@@ -61,6 +61,11 @@ const (
 	hsiFieldResponseExtractMetadata = "metadata_headers"
 	hsiFieldResponseLastMessageOnly = "last_message_only"
 	hsiFieldTLS                     = "tls"
+	hsiFieldMaxBodyBytes            = "max_body_bytes"
+	hsiFieldReadHeaderTimeout       = "read_header_timeout"
+	hsiFieldReadTimeout             = "read_timeout"
+	hsiFieldWriteTimeout            = "write_timeout"
+	hsiFieldIdleTimeout             = "idle_timeout"
 )
 
 type hsiConfig struct {
@@ -77,6 +82,11 @@ type hsiConfig struct {
 	CORS               httpserver.CORSConfig
 	Response           hsiResponseConfig
 	TLSConfig          *tls.Config
+	MaxBodyBytes       int64
+	ReadHeaderTimeout  time.Duration
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
+	IdleTimeout        time.Duration
 }
 
 type hsiResponseConfig struct {
@@ -120,6 +130,29 @@ func hsiConfigFromParsed(pConf *service.ParsedConfig) (conf hsiConfig, err error
 		return
 	}
 	if conf.RateLimit, err = pConf.FieldString(hsiFieldRateLimit); err != nil {
+		return
+	}
+	{
+		var maxBody int
+		if maxBody, err = pConf.FieldInt(hsiFieldMaxBodyBytes); err != nil {
+			return
+		}
+		if maxBody < 0 {
+			err = fmt.Errorf("%s must not be negative", hsiFieldMaxBodyBytes)
+			return
+		}
+		conf.MaxBodyBytes = int64(maxBody)
+	}
+	if conf.ReadHeaderTimeout, err = pConf.FieldDuration(hsiFieldReadHeaderTimeout); err != nil {
+		return
+	}
+	if conf.ReadTimeout, err = pConf.FieldDuration(hsiFieldReadTimeout); err != nil {
+		return
+	}
+	if conf.WriteTimeout, err = pConf.FieldDuration(hsiFieldWriteTimeout); err != nil {
+		return
+	}
+	if conf.IdleTimeout, err = pConf.FieldDuration(hsiFieldIdleTimeout); err != nil {
 		return
 	}
 	if conf.CertFile, err = pConf.FieldString(hsiFieldCertFile); err != nil {
@@ -261,6 +294,26 @@ You can access these metadata fields using xref:configuration:interpolation.adoc
 			service.NewStringField(hsiFieldRateLimit).
 				Description("An optional xref:components:rate_limits/about.adoc[rate limit] to throttle requests by.").
 				Default(""),
+			service.NewIntField(hsiFieldMaxBodyBytes).
+				Description("The largest request body, in bytes, accepted on the `path` endpoint (after any request middleware has accepted the request), and the largest websocket message. Larger requests get a 413 response. Zero means no limit.").
+				Advanced().
+				Default(0),
+			service.NewDurationField(hsiFieldReadHeaderTimeout).
+				Description("How long the server waits for request headers. Only applies with a custom `address`. Zero means no limit.").
+				Advanced().
+				Default("10s"),
+			service.NewDurationField(hsiFieldReadTimeout).
+				Description("How long the server waits for a whole request, body included. Only applies with a custom `address`. Zero means no limit. Leave at zero when websocket connections are used, since the deadline also applies to an upgraded connection.").
+				Advanced().
+				Default("0s"),
+			service.NewDurationField(hsiFieldWriteTimeout).
+				Description("How long the server may take to write a response, counted from the end of the request headers. Only applies with a custom `address`. Set it above `timeout`. Zero means no limit. Leave at zero when websocket connections are used.").
+				Advanced().
+				Default("0s"),
+			service.NewDurationField(hsiFieldIdleTimeout).
+				Description("How long an idle keep-alive connection stays open. Only applies with a custom `address`. Zero means no limit.").
+				Advanced().
+				Default("120s"),
 			service.NewServerTLSToggledField(hsiFieldTLS),
 			service.NewStringField(hsiFieldCertFile).
 				Description("Enable TLS by specifying a certificate and key file. Only valid with a custom `address`.").
@@ -370,9 +423,11 @@ func RegisterCustomHTTPServerInput(name string, mdlWareConst HTTPInputMiddleware
 			// can return a proper service.BatchInput implementation.
 
 			oldMgr := interop.UnwrapManagement(mgr)
-			mdWare, err := mdlWareConst(conf)
-			if err != nil {
-				return nil, err
+			var mdWare HTTPInputMiddlewareMeta
+			if mdlWareConst != nil {
+				if mdWare, err = mdlWareConst(conf); err != nil {
+					return nil, err
+				}
 			}
 
 			i, err := newHTTPServerInput(hsiConf, oldMgr, mdWare)
@@ -417,8 +472,12 @@ func newHTTPServerInput(conf hsiConfig, mgr bundle.NewManagement, middleware HTT
 	if conf.Address != "" {
 		gMux = mux.NewRouter()
 		server = &http.Server{
-			Addr:      conf.Address,
-			TLSConfig: conf.TLSConfig,
+			Addr:              conf.Address,
+			TLSConfig:         conf.TLSConfig,
+			ReadHeaderTimeout: conf.ReadHeaderTimeout,
+			ReadTimeout:       conf.ReadTimeout,
+			WriteTimeout:      conf.WriteTimeout,
+			IdleTimeout:       conf.IdleTimeout,
 		}
 		if server.Handler, err = conf.CORS.WrapHandler(gMux); err != nil {
 			return nil, fmt.Errorf("bad CORS configuration: %w", err)
@@ -476,7 +535,23 @@ func newHTTPServerInput(conf hsiConfig, mgr bundle.NewManagement, middleware HTT
 
 //------------------------------------------------------------------------------
 
-func (h *httpServerInput) extractMessageFromRequest(r *http.Request) (message.Batch, error) {
+// errMiddlewareRejected marks a request the custom middleware refused.
+var errMiddlewareRejected = errors.New("middleware failed")
+
+// runMiddleware runs the custom request middleware, if any. It runs before
+// the request body is read, so a refused request costs no body read.
+func (h *httpServerInput) runMiddleware(r *http.Request) (map[string]any, error) {
+	if h.middlewareMeta == nil {
+		return nil, nil
+	}
+	metaData, err := h.middlewareMeta(r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errMiddlewareRejected, err)
+	}
+	return metaData, nil
+}
+
+func (h *httpServerInput) extractMessageFromRequest(r *http.Request, middlewareMeta map[string]any) (message.Batch, error) {
 	msg := message.QuickBatch(nil)
 
 	contentType := r.Header.Get("Content-Type")
@@ -565,15 +640,9 @@ func (h *httpServerInput) extractMessageFromRequest(r *http.Request) (message.Ba
 		}
 	}
 
-	if h.middlewareMeta != nil {
-		metaData, err := h.middlewareMeta(r)
-		if err != nil {
-			return nil, fmt.Errorf("middleware failed: %w", err)
-		}
-		for key, value := range metaData {
-			for _, part := range msg {
-				part.MetaSetMut(key, value)
-			}
+	for key, value := range middlewareMeta {
+		for _, part := range msg {
+			part.MetaSetMut(key, value)
 		}
 	}
 
@@ -617,9 +686,24 @@ func (h *httpServerInput) postHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msg, err := h.extractMessageFromRequest(r)
+	middlewareMeta, err := h.runMiddleware(r)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
+		h.log.Warn("Request read failed: %v\n", err)
+		return
+	}
+
+	if h.conf.MaxBodyBytes > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, h.conf.MaxBodyBytes)
+	}
+
+	msg, err := h.extractMessageFromRequest(r, middlewareMeta)
+	if err != nil {
+		if maxErr := (*http.MaxBytesError)(nil); errors.As(err, &maxErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Bad request", http.StatusBadRequest)
+		}
 		h.log.Warn("Request read failed: %v\n", err)
 		return
 	}
@@ -789,6 +873,11 @@ func (h *httpServerInput) wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	var middlewareMeta map[string]any
+	if middlewareMeta, err = h.runMiddleware(r); err != nil {
+		return
+	}
+
 	upgrader := websocket.Upgrader{}
 
 	var ws *websocket.Conn
@@ -796,6 +885,9 @@ func (h *httpServerInput) wsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	if h.conf.MaxBodyBytes > 0 {
+		ws.SetReadLimit(h.conf.MaxBodyBytes)
+	}
 
 	resChan := make(chan error, 1)
 	throt := throttle.New(throttle.OptCloseChan(h.shutSig.SoftStopChan()))
@@ -856,6 +948,9 @@ func (h *httpServerInput) wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, c := range r.Cookies() {
 			part.MetaSetMut(c.Name, c.Value)
+		}
+		for key, value := range middlewareMeta {
+			part.MetaSetMut(key, value)
 		}
 		tracing.InitSpans(h.mgr.Tracer(), "input_http_server_websocket", msg)
 
