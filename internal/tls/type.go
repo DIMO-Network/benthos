@@ -36,6 +36,9 @@ type Config struct {
 	RequireMutualTLS    bool               `json:"require_mutual_tls" yaml:"require_mutual_tls"`
 	ClientRootCAS       string             `json:"client_root_cas" yaml:"client_root_cas"`
 	ClientRootCASFile   string             `json:"client_root_cas_file" yaml:"client_root_cas_file"`
+	// MinVersion is the lowest TLS version a server accepts: "1.2" or "1.3".
+	// Empty means 1.2.
+	MinVersion string `json:"min_version" yaml:"min_version"`
 }
 
 // NewConfig creates a new Config with default values.
@@ -141,6 +144,15 @@ func (c *Config) GetNonToggled(f ifs.FS) (*tls.Config, error) {
 	if c.RequireMutualTLS {
 		initConf()
 		tlsConf.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+
+	switch c.MinVersion {
+	case "", "1.2":
+	case "1.3":
+		initConf()
+		tlsConf.MinVersion = tls.VersionTLS13
+	default:
+		return nil, fmt.Errorf("min_version %q: use 1.2 or 1.3", c.MinVersion)
 	}
 
 	return tlsConf, nil

@@ -5,6 +5,7 @@ package tls
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -424,4 +425,43 @@ func TestRequireMutualTLS(t *testing.T) {
 
 	err = resp.Body.Close()
 	require.NoError(t, err)
+}
+
+func TestMinVersion(t *testing.T) {
+	for in, want := range map[string]uint16{"": tls.VersionTLS12, "1.2": tls.VersionTLS12, "1.3": tls.VersionTLS13} {
+		c := Config{Enabled: true, MinVersion: in}
+		got, err := c.Get(nil)
+		require.NoError(t, err, in)
+		require.Equal(t, want, got.MinVersion, in)
+	}
+	c := Config{Enabled: true, MinVersion: "1.1"}
+	_, err := c.Get(nil)
+	require.ErrorContains(t, err, `min_version "1.1"`)
+}
+
+func TestMinVersionRefusesOlderClients(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	serverIP := strings.Split(server.Listener.Addr().String(), ":")[0]
+	caCertPem, _, caCert, caKey, err := CreateCACertificate()
+	require.NoError(t, err)
+	serverCert, serverKey, err := CreateSignedCertificate(caCert, caKey, serverIP)
+	require.NoError(t, err)
+	serverConfig := Config{Enabled: true, MinVersion: "1.3", ServerCertificates: []ClientCertConfig{{Cert: string(serverCert), Key: string(serverKey)}}}
+	server.TLS, err = serverConfig.GetNonToggled(nil)
+	require.NoError(t, err)
+	server.StartTLS()
+	defer server.Close()
+
+	pool := x509.NewCertPool()
+	require.True(t, pool.AppendCertsFromPEM(caCertPem))
+	get := func(maxVersion uint16) error {
+		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MaxVersion: maxVersion}}}
+		resp, err := client.Get(server.URL)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	require.Error(t, get(tls.VersionTLS12), "a TLS 1.2 client is refused")
+	require.NoError(t, get(tls.VersionTLS13))
 }
