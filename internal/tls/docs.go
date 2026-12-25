@@ -25,8 +25,8 @@ func ServerFieldSpec() docs.FieldSpec {
 			"client_root_cas_file", "An optional path of a root certificate authority file to use for checking client certs when mTLS is required. This is a file, often with a .pem extension, containing a certificate chain from the parent trusted root certificate, to possible intermediate signing certificates, to the host certificate.", "./root_cas.pem",
 		).HasDefault(""),
 		docs.FieldString(
-			"min_version", "The lowest TLS version the server accepts.",
-		).HasOptions("1.2", "1.3").HasDefault("1.2"),
+			"min_version", "The lowest TLS version the server accepts: `1.2` or `1.3`. Any other value stops the component at start.",
+		).HasDefault("1.2"),
 	)
 }
 
