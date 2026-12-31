@@ -16,7 +16,7 @@ func FieldSpec() docs.FieldSpec {
 // ServerFieldSpec returns a spec for a common TLS field used by a server.
 func ServerFieldSpec() docs.FieldSpec {
 	return baseFieldSpec().WithChildren(
-		baseCertType("server_certs", "A list of server certificates to use. For each certificate either the fields `cert` and `key`, or `cert_file` and `key_file` should be specified, but not both."),
+		baseCertType("server_certs", "A list of server certificates to use. For each certificate either the fields `cert` and `key`, or `cert_file` and `key_file` should be specified, but not both. A certificate given as files is reread at most every 30 seconds, so a renewed certificate is served without a restart."),
 		docs.FieldBool("require_mutual_tls", "Whether to require mutual TLS authentication. When enabled the server will require a client certificate to be presented during the handshake.").HasDefault(false),
 		docs.FieldString(
 			"client_root_cas", "An optional root certificate authority to use for checking client certs when mTLS is required. This is a string, representing a certificate chain from the parent trusted root certificate, to possible intermediate signing certificates, to the host certificate.", "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----",

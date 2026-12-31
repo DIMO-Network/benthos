@@ -122,13 +122,24 @@ func (c *Config) GetNonToggled(f ifs.FS) (*tls.Config, error) {
 		tlsConf.Certificates = append(tlsConf.Certificates, cert)
 	}
 
-	for _, conf := range c.ServerCertificates {
-		cert, err := conf.Load(f)
+	if hasFileServerCert(c.ServerCertificates) {
+		// Served through GetCertificate so that a certificate renewed on disk
+		// is picked up without a restart.
+		r, err := newServerCertReloader(f, c.ServerCertificates, nil)
 		if err != nil {
 			return nil, err
 		}
 		initConf()
-		tlsConf.Certificates = append(tlsConf.Certificates, cert)
+		tlsConf.GetCertificate = r.getCertificate
+	} else {
+		for _, conf := range c.ServerCertificates {
+			cert, err := conf.Load(f)
+			if err != nil {
+				return nil, err
+			}
+			initConf()
+			tlsConf.Certificates = append(tlsConf.Certificates, cert)
+		}
 	}
 
 	if c.EnableRenegotiation {
